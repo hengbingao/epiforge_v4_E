@@ -1,0 +1,297 @@
+# ================================================================
+# EpiForge V4 -- element-token representation
+# ================================================================
+# How V4 differs from V3 at the root:
+#   V3: the +/-100kb window around a site is squashed into a fixed vector -> MLP/Transformer
+#   V4: the genomic neighbourhood is a set of element tokens (peak / gene / dCas9 site)
+#   The main model does not use DNA sequence.
+#
+# This file is the M1 (table building + baseline) config. Model hyper-parameters come in M2.
+# ================================================================
+
+project:
+  name: "epiforge_v4"
+  version: "4.0.0-M1"
+  seed: 42
+
+# -- BEP directories (same as V3) ----------------------------------
+beps:
+  - {name: BEP073_GFP,       role: control,   index: 0}
+  - {name: BEP100_ZIM3,      role: repressor, index: 1}
+  - {name: BEP396_FOG1,      role: repressor, index: 2}
+  - {name: BEP486_SREBF2ddr, role: activator, index: 3}
+  - {name: BEP137_p65HSF1,   role: activator, index: 4}
+  - {name: BEP217_HDAC4,     role: repressor, index: 5}
+  - {name: BEP304_REST,      role: repressor, index: 6}
+  - {name: BEP447_RCOR1,     role: repressor, index: 7}
+  - {name: BEP450_SAP30,     role: repressor, index: 8}
+  - {name: BEP491_KLF11ddr,  role: repressor, index: 9}
+
+control_bep: BEP073_GFP
+
+histone_marks:
+  - H3K4me3
+  - H3K4me2
+  - H3K4me1
+  - H3K27ac
+  - H3K9ac
+  - H3K14ac
+  - H3K18ac
+  - H4K16ac
+  - H4K5ac
+  - H4K8ac
+  - H4K20ac
+  - H2BK20ac
+  - H3R17me2a
+  - H3R8me2a
+  - H3K27me3
+  - H3K9me3
+  - H3K9me2
+  - H4K20me3
+  - H2AK119ub1
+  - H3K36me3
+  - H3K36me2
+  - Pol_II_Ser2P
+  - Total_RNA_Pol_II
+  - H3K27me1
+  - H4K20me1
+
+atac_name: ATAC
+
+chromatin_states:
+  - active_promoter
+  - transcribed_gene
+  - mitotic
+  - transcribed_argme
+  - active_enhancer
+  - argme_coactivation
+  - weak_promoter
+  - strong_polycomb
+  - polycomb_bivalent
+  - heterochromatin
+  - quiescent
+
+gene_types:            # any gene_type not listed is folded into other
+  - protein_coding
+  - lncRNA
+  - antisense
+  - processed_pseudogene
+  - miRNA
+  - snRNA
+
+# -- data paths ----------------------------------------------------
+data:
+  # The code lives under AI_train_v4/; HEK293T and genome are symlinks into AI_train/.
+  source_cell:
+    name: HEK293T
+    root: "/group/ll010/hgao/epimodifier/CUTnTag/singleepimod_comprehensive_CT/AI_train_v4/HEK293T"
+
+  genome:
+    chrom_sizes:    "/group/ll010/hgao/epimodifier/CUTnTag/singleepimod_comprehensive_CT/AI_train_v4/genome/hg38.chrom.sizes"
+    annotation_gtf: "/group/ll010/hgao/epimodifier/CUTnTag/singleepimod_comprehensive_CT/AI_train_v4/genome/gencode.v38.annotation.gtf"
+    blacklist:      "/group/ll010/hgao/epimodifier/CUTnTag/singleepimod_comprehensive_CT/AI_train_v4/genome/hg38-blacklist.v2.bed"
+    cpg_bed:        "/group/ll010/hgao/epimodifier/CUTnTag/singleepimod_comprehensive_CT/AI_train_v4/genome/cpg_islands.bed"
+    # The V4 main model does not use DNA sequence, so no fasta is needed.
+
+  # Sub-paths relative to source_cell.root (same convention as V3)
+  layout:
+    histone:   "{bep}/histone/{mark}_rep{rep}.bedgraph"
+    atac:      "{bep}/atac/ATAC_rep{rep}.bedgraph"
+    rna:       "rna/RNA_{bep}_rep{rep}.tsv"
+    dcas9_chip: "dcas9/dCas9_ChIP.bedgraph"
+    dcas9_input: "dcas9/Input.bedgraph"
+    dcas9_peaks: "dcas9/dCas9_peaks.narrowPeak"
+    chromhmm:  "chromhmm/chromhmm_states.bed"
+    replicates: [1, 2]
+
+  # Sub-binning inside a peak. Off by default -- get a baseline with whole peaks first.
+  #
+  # Why split: a wide peak (an H3K36me3 / H3K27me3 domain can be tens of kb) summarised
+  # by one interval mean averages away its internal heterogeneity. More importantly,
+  # rho(distance) uses the token midpoint-to-dCas9 distance, systematically too large for
+  # a wide peak -- a 30 kb domain's midpoint is 20 kb away while its near end may be 5 kb.
+  #
+  # Why not on by default: the smaller the bin, the fewer counts it holds and the noisier
+  # its log2FC, and the noise ceiling drops with it. That trades signal-to-noise for
+  # spatial resolution; it is not free. How fine to go is empirical -- run
+  # measure_bin_width.py first, it gives the noise-ceiling curve vs bin width. Do not guess.
+  peak_split:
+    enabled:      false
+    min_width:    3000      # only split peaks wider than this; narrow ones stay one token
+    segment_bp:   1000      # segment length
+    max_segments: 20        # cap per peak, so a very wide domain cannot make hundreds of tokens
+    # With splitting on, tokens get denser and the genomic span covered by k_up/k_down
+    # shrinks (what used to be 10 peaks of span may now be 2 peaks).
+    # So raise tokens.k_up / k_down along with it, or the receptive field contracts.
+
+  # GFP (baseline) broadPeaks: control-sample peaks only, never from a BEP-treated
+  # sample, or label information leaks into the input through the peak definition.
+  peak_calling:
+    dir:            "marker_peakcalling"
+    suffix:         ".broadPeak"
+    control_tokens: ["GFP", "BEP073"]
+    aliases:        {}        # e.g. Pol_II_Ser2P: ["PolII_Ser2P"]
+    # Three usable quality columns among a MACS2 broadPeak's 9 fields:
+    #   col 5 score       = int(10 x qValue), redundant with col 9
+    #   col 7 signalValue = fold enrichment, measured dynamic range only 1.5-15
+    #   col 9 qValue      = -log10(q), measured dynamic range 1.2-334
+    # Prefer qValue: an order of magnitude more discriminating, with an absolute
+    # meaning (1.3 ~ FDR 5%, 2.0 ~ 1%, 3.0 ~ 0.1%) that also makes it comparable
+    # across marks -- it combines enrichment and coverage depth instead of being
+    # hostage to the scale difference between broad domains and narrow peaks the
+    # way fold enrichment is. Whether these columns may be used depends on calling:
+    #
+    #   called on GFP BAMs only (recommended) -> usable. signalValue and qValue then
+    #     reflect control signal only, with no treatment information. Prefer qValue:
+    #     an order of magnitude more dynamic range than fold enrichment (1.2-334 vs
+    #     1.5-15), an absolute meaning, and comparability across marks.
+    #
+    #   called on GFP + all BEPs merged -> **not usable**. A peak's q=334 may only mean
+    #     its signal is off the scale in some BEP, so filtering on it preferentially
+    #     keeps peaks strongly induced by a BEP and makes the leak worse. Then only
+    #     gfp_keep_top_frac (below) works. diagnose_labels.py [6] quantifies the leak.
+    min_signal:     0.0       # absolute floor on column 7
+    min_qvalue:     0.0       # absolute floor on column 9. Set 2.0 for FDR 1%
+    filter_by:      qvalue    # which column keep_top_frac quantiles: qvalue | signal
+    # Keep this fraction per mark, highest on filter_by. 0 or 1.0 = no filtering.
+    # Absolute threshold and quantile stack: threshold first, then the quantile.
+    keep_top_frac:  0.0
+
+    # -- filtering by the actual GFP signal ------------------------------
+    # broadPeak only supplies candidate positions; whether one is kept is decided by
+    # that interval's signal on the **GFP bedgraph**, which comes from control samples
+    # only -- so this filter never carries treatment information, however peaks were called.
+    #
+    # When peaks were called on merged samples: this is the **only** filter that blocks
+    #   the leak, and must be used. (It is an approximation -- MACS2 accounts for local
+    #    background and significance, which a plain signal threshold cannot. The truly
+    #    clean fix is re-calling peaks on GFP BAMs alone.)
+    # When peaks were called on GFP only: the leak does not exist and these become an
+    #   optional extra filter; prefer min_qvalue / keep_top_frac and leave these at 0.
+    gfp_min_signal:    0.0    # absolute floor on the GFP interval mean (after normalisation)
+    gfp_keep_top_frac: 0.0    # keep this fraction per mark, highest GFP signal
+    min_width:      100       # drop peaks that are too narrow
+    max_width:      100000    # drop abnormally wide peaks (usually artefacts)
+    drop_blacklist: true
+
+# -- raster and normalisation --------------------------------------
+raster:
+  bin_size:    50            # bp, same as V3
+  # bedgraphs hold raw counts with no depth normalisation, and depth differs a lot between marks.
+  # Normalisation: each file is scaled by sum(value * interval length) to norm_total.
+  # Written as an integer rather than 1.0e9: PyYAML follows YAML 1.1, where the exponent
+  # form needs a sign (1.0e+9) to parse as a float -- 1.0e9 becomes a **string**.
+  # tokens.py has an explicit float() so it happens to work, but do not leave the trap.
+  norm_total:  1000000000     # RPGC-like, 1x genome coverage
+  #
+  # This value and the pseudocount are a pair: after normalisation, typical peak signal
+  # is about norm_total / genome length x (peak enrichment). Under the 1e9 convention the
+  # median is only ~0.9, smaller than pseudocount=1.0, so the label is dominated by a
+  # constant (measured: 75% of token labels were pure noise). Tune only one of the two --
+  # scaling signal and pc together leaves the FC unchanged. Set the pseudocount with
+  # tune_label_params.py and leave this alone. 0 disables normalisation (debugging only).
+  pseudocount: 1.0           # the pc in log2((BEP+pc)/(GFP+pc))
+
+# -- token table building ------------------------------------------
+tokens:
+  # D_max follows from the M0 audit; set a generous cap, override with --d-max when building.
+  d_max_bp:      200000
+  k_up:          10          # nearest peaks taken upstream of the anchor, per mark
+  k_down:        10
+  promoter_up:   2000        # how many bp upstream of the TSS count as promoter
+  promoter_down: 500
+  # dCas9 dose = log2((ChIP + pc) / (Input + pc)), computed over the peak interval
+  dcas9_min_dose: 0.0        # drop dCas9 peaks below this dose (0 = keep all)
+
+  # -- quality filtering of the dCas9 sites -----------------------------------
+  # Only effective when dcas9_peaks is broadPeak (9 columns) or narrowPeak (10 columns);
+  # BED3 has no qValue to use.
+  #
+  # Why it matters: one false-positive site (where the sgRNA did not really bind) makes
+  # nearby peaks count as "near" samples -- such a peak may be 500 bp from the false site
+  # and 20 kb from a real one. That pollutes rho(distance), and the model cannot tell.
+  dcas9_min_qvalue:     0.0  # floor on MACS2 qValue (-log10 q); 2.0 ~ FDR 1%
+  dcas9_keep_top_frac:  0.0  # keep this fraction with the highest qValue (0 = no filtering)
+  #
+  # Format advice: call the dCas9 ChIP with `macs2 callpeak --call-summits` (narrow),
+  # not --broad. dCas9 binds at a point (sgRNA 20nt + PAM), not as a domain.
+  # narrowPeak's column 10 is the summit offset = the real binding point, making the
+  # distance feature several hundred bp sharper -- the scale rho(distance) resolves inside 1 kb.
+  anchors:
+    dcas9_peaks:    true     # one anchor per dCas9 site
+    expressed_genes: true    # one anchor per expressed gene (GFP TPM > min_tpm)
+    min_tpm:        1.0
+
+# -- splits (frozen once the tables are built) ---------------------
+split:
+  test_chroms: ["chr8", "chr18"]
+  val_chroms:  ["chr9"]
+  # Everything else is training. Held out by chromosome, avoiding the overlapping-window leak of V3's random site split.
+  autosomes_only: true       # table building defaults to chr1-22 (override with --chroms)
+
+# -- distance strata (for reports; same bins as V3) ----------------
+strata:
+  edges_bp: [1000, 5000, 20000, 50000]
+  # names: peak | <1kb | 1-5kb | 5-20kb | 20-50kb | >50kb
+
+# -- baseline models -----------------------------------------------
+baseline:
+  models: ["zero", "median", "ridge", "gbt"]
+  ridge_alphas: [0.1, 1.0, 10.0, 100.0, 1000.0]
+  gbt:
+    max_iter:        400
+    learning_rate:   0.05
+    max_leaf_nodes:  31
+    min_samples_leaf: 40
+    l2_regularization: 1.0
+    early_stopping:  true
+    validation_fraction: null   # use the explicit val chromosomes, not a random split
+  # Cap on training samples (0 = use all); the number of (peak, BEP) pairs = n_peak * 9
+  max_train_samples: 0
+
+# -- V4 model and training (M2) ------------------------------------
+train_v4:
+  d_model:   256
+  nhead:     8
+  n_layers:  4               # the docs say 4-6; start at 4 -- judge more layers on the val set
+  dropout:   0.1
+  max_tokens: 520            # 26 marks x 10 per side = 520 cap
+
+  batch_size: 16             # one sample is an anchor's whole neighbourhood, far heavier than V3's single site
+  epochs:     40
+  lr:         0.0003
+  weight_decay: 0.01
+  warmup_epochs: 3
+  gradient_clip: 1.0
+  early_stopping_patience: 10
+  # Checkpoints: every epoch writes last.pt (for resuming) and best.pt (best on val),
+  # overwritten in place, ~54 MB each, not accumulating. Both hold optimizer + scheduler state.
+  # The setting below keeps extra numbered archives; 0 = keep none.
+  # last.pt + best.pt already cover resuming and taking the best, so a non-zero value
+  # only helps when revisiting some intermediate epoch, and costs 54 MB per copy.
+  save_every_n_epochs: 0
+  gene_loss_weight: 0.5      # weight of the gene loss in stage s3
+  # rho has only n_bep x 3 parameters (per-BEP tau, gate, dose sensitivity), and its
+  # gradients measure 1-2 orders of magnitude smaller than the Transformer body's. On a
+  # shared lr tau barely moves -- and tau is read as a result. So it gets its own lr.
+  rho_lr_mult: 50.0
+
+  # Weight the loss by each mark's reliability. Replicate noise gives each mark's
+  # explainable-variance fraction, and a noisy mark's label loss is pushed near zero --
+  # equivalent to a **soft delete**: its peaks stay in the table and still serve as
+  # neighbourhood tokens providing chromatin context for other marks, they just stop
+  # dragging the shared encoder. No need to edit histone_marks or rebuild anything.
+  #   none           all 1 (old behaviour). In practice this rewards noisy marks --
+  #                  normalising by label sd makes a noisy mark's sd smaller, not larger.
+  #   noise_ceiling  weight = clip(1 - noise variance / label variance, floor, 1)
+  #   snr            weight = SNR/(1+SNR), gentler than the above
+  mark_weight_mode: noise_ceiling
+  reliability_floor: 0.02    # not 0: an output head that receives no gradient at all drifts
+  noise_floor: 0.05          # floor on the per-token noise weight, see dataset_v4
+
+  # Floor on the noise weight. Tokens with small replicate differences get very high
+  # weights; this floor keeps a few tokens from dominating the gradient. Units: log2FC variance.
+  noise_floor: 0.05
+
+logging:
+  out_dir: "./outputs_v4"
